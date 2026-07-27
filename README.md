@@ -88,7 +88,7 @@ Mutate `this.state`, call `this.render()`. Props auto-render when set by a paren
 </script>
 ```
 
-One URL. Everything included — lit-html, `repeat`, `classMap`, `styleMap`, `unsafeHTML`, `Router`, `QueryClient`. **9.1KB gzipped.** No importmap, no coordination, no trailing-slash gotchas.
+One URL. Everything included — lit-html, `repeat`, `live`, `classMap`, `styleMap`, `unsafeHTML`, `Router`, `QueryClient`. **9.3KB gzipped.** No importmap, no coordination, no trailing-slash gotchas.
 
 Use the importmap approach for multi-page sites (shared lit-html cache). Use the standalone bundle for prototypes, single-file apps, and when you want one import line.
 
@@ -98,14 +98,13 @@ Use the importmap approach for multi-page sites (shared lit-html cache). Use the
 
 ```js
 // Importmap approach
-import { CoupElement, Store, html, svg, nothing } from 'coup'
-import { repeat } from 'lit-html/directives/repeat.js'
+import { CoupElement, Store, html, svg, nothing, repeat, live } from 'coup'
 import { Router } from 'coup/router.js'
 import { QueryClient } from 'coup/query.js'
 
 // Standalone bundle — everything in one import
 import { CoupElement, Store, html, svg, nothing,
-         repeat, classMap, styleMap, unsafeHTML, Router, QueryClient
+         repeat, live, classMap, styleMap, unsafeHTML, Router, QueryClient
 } from 'https://esm.sh/coup-js/standalone'
 ```
 
@@ -115,7 +114,8 @@ import { CoupElement, Store, html, svg, nothing,
 | `Store` | coup | Lightweight observable state container |
 | `html`, `svg` | lit-html | Tagged template functions for DOM |
 | `nothing` | lit-html | Render-nothing sentinel |
-| `repeat` | lit-html | Keyed list rendering (standalone: included) |
+| `repeat` | lit-html | Keyed list rendering |
+| `live` | lit-html | `.value` binding that re-syncs inputs the user typed in |
 | `classMap` | lit-html | Conditional CSS classes (standalone only) |
 | `styleMap` | lit-html | Dynamic inline styles (standalone only) |
 | `unsafeHTML` | lit-html | Render raw HTML strings (standalone only) |
@@ -739,8 +739,7 @@ html`
 Use `repeat` from lit-html when items can be reordered, added, or removed:
 
 ```js
-import { CoupElement, html } from 'coup'
-import { repeat } from 'lit-html/directives/repeat.js'
+import { CoupElement, html, repeat } from 'coup'
 
 class TodoList extends CoupElement {
   static tag = 'todo-list'
@@ -769,9 +768,37 @@ class TodoList extends CoupElement {
 
 Without `repeat`, lit-html reuses DOM nodes positionally — if you reorder a list, the text might not move with its element. `repeat` ensures DOM nodes follow their data by key.
 
+### Form controls your code rewrites: `live()`
+
+lit dirty-checks a `.value` binding against the value it last **committed**, not
+against the DOM. When the user types, the DOM changes without lit knowing, so
+re-rendering the value they typed over looks like "no change" and is skipped:
+
+```js
+this.state.text = 'original'   // lit commits "original"
+// user types "edited" — lit still believes the value is "original"
+this.state.text = 'original'   // a Format/Reset button recomputes the same string
+this.render()                  // "original" === "original", write skipped
+                               // the textarea still shows "edited"
+```
+
+The symptom is a button that works the first time and then appears dead, or one
+that only works when it produces a value that happens to be new.
+
+`live()` reads the DOM property before deciding, so it always re-syncs:
+
+```js
+import { live } from 'coup'
+html`<textarea .value=${live(this.state.text)}></textarea>`
+```
+
+Use it on any control your code can set back to a value it already rendered —
+format, reset, revert, restore-from-snapshot. Plain `.value=${x}` is fine for
+controls only your code writes.
+
 ### Other lit-html directives
 
-Coup re-exports `html`, `svg`, and `nothing`. For lit-html directives like `repeat`, import directly:
+Coup re-exports `html`, `svg`, `nothing`, `repeat`, and `live`. For other lit-html directives, import directly:
 
 ```js
 import { ref, createRef } from 'lit-html/directives/ref.js'
@@ -786,8 +813,7 @@ See the full list: [lit-html built-in directives](https://lit.dev/docs/templates
 A parent/child component pair using props, state, events, and keyed lists:
 
 ```js
-import { CoupElement, html } from 'coup'
-import { repeat } from 'lit-html/directives/repeat.js'
+import { CoupElement, html, repeat } from 'coup'
 
 // ── Child: receives data via props, emits events upward ──
 class TaskItem extends CoupElement {

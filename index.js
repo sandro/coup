@@ -7,8 +7,14 @@
 
 import { render as litRender, html, svg, nothing } from 'lit-html'
 import { repeat } from 'lit-html/directives/repeat.js'
+import { live } from 'lit-html/directives/live.js'
 
-export { html, svg, nothing, repeat, shallowEqual }
+// `live` is re-exported because lit-html's default dirty-check compares against
+// the value it last *committed*, not what is actually in the DOM. A user typing
+// in an <input> changes the DOM without lit knowing, so re-rendering the value
+// the user typed over is a no-op and the edit sticks. Bind form controls whose
+// value your code rewrites (format, reset, revert) with .value=${live(x)}.
+export { html, svg, nothing, repeat, live, shallowEqual }
 
 // --- Shallow equality for arrays and plain objects ---
 // Prevents re-renders when a parent passes a new array/object reference

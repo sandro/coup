@@ -1773,6 +1773,49 @@ assert(stormMaxWindowResult.windowMax !== null && stormMaxWindowResult.windowMax
 assert(stormMaxWindowResult.lifetimeMax >= 35, `Storm: __coupRenders() still reports the lifetime max (got ${stormMaxWindowResult.lifetimeMax}ms)`)
 
 
+// live() re-syncs an input the user has typed into.
+// lit's default dirty-check compares against the last committed value, not the
+// DOM. Re-rendering a value the user typed over is skipped, so a "format"/"reset"
+// button that recomputes the original string silently does nothing.
+const liveResult = await page.evaluate(async () => {
+  const { CoupElement, html, live } = await import('coup')
+
+  class LiveTest extends CoupElement {
+    static tag = 'live-test'
+    constructor() { super(); this.state = { plain: 'original', live: 'original' } }
+    template() {
+      return html`
+        <input class="plain" .value=${this.state.plain}>
+        <input class="live" .value=${live(this.state.live)}>
+      `
+    }
+  }
+  LiveTest.define()
+
+  const el = document.createElement('live-test')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  // The user types over both, the way a real edit does.
+  const plain = el.querySelector('.plain')
+  const live_ = el.querySelector('.live')
+  plain.value = 'typed'
+  live_.value = 'typed'
+
+  // The component puts the original value back and re-renders.
+  el.state.plain = 'original'
+  el.state.live = 'original'
+  el.render()
+  await new Promise(r => setTimeout(r, 50))
+
+  const out = { plain: plain.value, live: live_.value }
+  el.remove()
+  return out
+})
+assert(liveResult.live === 'original', `live(): re-render overwrites what the user typed (got "${liveResult.live}")`)
+assert(liveResult.plain === 'typed', `live(): plain .value binding still skips the write, which is why live() exists (got "${liveResult.plain}")`)
+
+
 // Summary
 console.log('\n' + (failed ? '❌ SOME TESTS FAILED' : '🎉 All tests passed!'))
 

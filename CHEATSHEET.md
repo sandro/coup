@@ -29,8 +29,7 @@ Alternative: importmap (better caching for multi-page sites):
 }}
 </script>
 <script type="module">
-  import { CoupElement, html } from 'coup'
-  import { repeat } from 'lit-html/directives/repeat.js'
+  import { CoupElement, html, repeat } from 'coup'
   import { Router } from 'coup/router.js'
 </script>
 ```
@@ -108,9 +107,37 @@ template() {
 
     <!-- keyed list (for reorder/add/remove) -->
     ${repeat(this.items, i => i.id, i => html`<li>${i.name}</li>`)}
+
+    <!-- form control your code rewrites: needs live(), see below -->
+    <textarea .value=${live(this.state.text)}></textarea>
   `
 }
 ```
+
+### `.value` on a control the user types in
+
+lit dirty-checks against the value it last **committed**, not what is in the DOM.
+Typing changes the DOM behind lit's back, so re-rendering the value the user typed
+over is treated as "no change" and skipped:
+
+```js
+this.state.text = 'original'   // rendered, lit commits "original"
+// user types "edited" — lit still thinks the value is "original"
+this.state.text = 'original'   // Format/Reset recomputes the same string
+this.render()                  // lit: "original" === "original", skips the write
+                               // the textarea still shows "edited"
+```
+
+Bind with `live()` whenever your code can set a control back to a value it
+already rendered — format, reset, revert, or restore-from-snapshot buttons:
+
+```js
+import { live } from 'coup'
+html`<textarea .value=${live(this.state.text)}></textarea>`
+```
+
+`live()` reads the DOM property before deciding, so it always re-syncs. Plain
+`.value=${x}` is fine for controls only your code writes.
 
 ## Lifecycle
 
