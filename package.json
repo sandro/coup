@@ -1,7 +1,7 @@
 {
   "name": "coup-js",
   "version": "0.1.0",
-  "description": "Zero-build web components. 2KB gzipped.",
+  "description": "Zero-build web components. 3.5KB gzipped.",
   "type": "module",
   "main": "index.js",
   "module": "index.js",

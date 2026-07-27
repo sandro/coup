@@ -8,7 +8,7 @@ You don't need a build step. You don't need a virtual DOM. You don't need hooks,
 
 Coup is a backbone you can graft opinions onto. It gives you the spine — rendering, events, lifecycle — and you attach whatever you want. No adapter layer, no plugin system, no "the coup way" of integrating things. It's your component, your DOM, your code.
 
-**Under 500 lines. One dependency ([lit-html](https://lit.dev/docs/libraries/standalone-templates/), ~3KB gzip). No build step. No CLI. No starter template.**
+**Under 700 lines. One dependency ([lit-html](https://lit.dev/docs/libraries/standalone-templates/), ~3KB gzip). No build step. No CLI. No starter template.**
 
 > **[Live examples →](https://sandro.github.io/coup/)**
 
@@ -88,7 +88,7 @@ Mutate `this.state`, call `this.render()`. Props auto-render when set by a paren
 </script>
 ```
 
-One URL. Everything included — lit-html, `repeat`, `classMap`, `styleMap`, `unsafeHTML`, `Router`. **7.4KB gzipped.** No importmap, no coordination, no trailing-slash gotchas.
+One URL. Everything included — lit-html, `repeat`, `classMap`, `styleMap`, `unsafeHTML`, `Router`, `QueryClient`. **9.1KB gzipped.** No importmap, no coordination, no trailing-slash gotchas.
 
 Use the importmap approach for multi-page sites (shared lit-html cache). Use the standalone bundle for prototypes, single-file apps, and when you want one import line.
 
@@ -1169,4 +1169,4 @@ Coup opts out. Events for communication. A plain object for shared state. Functi
 
 ---
 
-One file. 2KB gzipped. Zero build. That's a coup.
+One file. 3.5KB gzipped. Zero build. That's a coup.
