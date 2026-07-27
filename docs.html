@@ -1053,18 +1053,40 @@ __qc._aborts     <span class="cm">// active AbortControllers</span></code></pre>
       <h2 id="debug">Debug Mode</h2>
       <p>Flip one switch and coup watches your back.</p>
 
-      <pre><code>CoupElement.debug = <span class="kw">true</span></code></pre>
+      <pre><code>CoupElement.debug = <span class="kw">true</span>     <span class="cm">// warnings + render monitor + cheap render log</span>
+CoupElement.debug = <span class="str">'trace'</span>  <span class="cm">// ...plus a stack trace per render</span>
+CoupElement.debug = <span class="kw">false</span>    <span class="cm">// off (production default)</span></code></pre>
 
-      <p>When enabled:</p>
+      <p>When enabled (<code>true</code> or <code>'trace'</code>):</p>
       <ul>
-        <li><strong>Render logging</strong> — every render logs to the console with a collapsed stack trace (click to expand the call stack)</li>
+        <li><strong>Render logging</strong> — every render logs a one-line console entry naming the component and the store key that caused it (e.g. <code>&lt;app-root&gt; render (sidebarWidth)</code>)</li>
+        <li><strong>Render monitor</strong> — renders are counted and timed per tag, and a <em>render storm</em> triggers a warning (see below)</li>
         <li><strong>Error overlay</strong> — if <code>template()</code> throws, a full-screen overlay shows the component, error message, and stack trace</li>
         <li><strong>Prop freezing</strong> — object and array props are frozen to catch accidental mutation</li>
         <li><strong>Prop shadowing</strong> — warns if a prop name conflicts with a CoupElement method</li>
         <li><strong>Undefined template</strong> — warns if <code>template()</code> returns <code>undefined</code> instead of <code>html`...`</code></li>
       </ul>
 
-      <p>Zero cost when off — all checks are gated behind the flag.</p>
+      <p>Zero cost when off — all checks are gated behind the flag, and the <code>Store.set</code> fast path is byte-for-byte identical to production.</p>
+
+      <h3>Render monitor</h3>
+      <p>coup re-renders a whole component at a time, so the same store write is nearly free in a small leaf and expensive in the app shell. A value that ticks on a timer, a drag, or a stream can quietly re-render an ancestor dozens of times a second. That asymmetry is the framework's main performance trap, so debug mode measures it.</p>
+      <p>Every render is attributed to the store key that scheduled it: <code>Store.set</code> records which keys actually changed value, and any render triggered during that update is credited to them. When one tag renders more than <strong>25 times in a second</strong>, coup warns once (with a 5s cooldown), naming the writer rather than the victim. The keys and the worst-render time come from that one-second window, so a key that drove renders earlier in the component's life is never blamed for a storm it did not cause:</p>
+      <pre><code>[coup] render storm: &lt;app-root&gt; rendered 26x in the last 1000ms
+(0.6ms worst render). Store keys written nearby: sidebarWidth(198).
+If one value changes continuously (a timer, a drag, a stream), write
+it to the DOM directly and commit to the store once when it settles.</code></pre>
+      <p>Console helpers (debug mode only):</p>
+      <ul>
+        <li><code>__coupRenders()</code> — <code>console.table</code> of tag / renders / total ms / max ms / avg ms / driving keys</li>
+        <li><code>__coupStoreWrites()</code> — recent store writes, newest last, each split into keys that changed vs no-op writes</li>
+        <li><code>__coupResetRenders()</code> — clear all tallies</li>
+      </ul>
+
+      <h3>Render stack traces</h3>
+      <p>Stack traces are their own level — <code>console.trace()</code> formats a full stack on every render and, during a storm, buries the signal under identical stacks. <code>debug = true</code> logs the cheap one-line entry instead. When you need to know <em>where</em> a render was scheduled from, opt in:</p>
+      <pre><code>CoupElement.debug = <span class="str">'trace'</span>  <span class="cm">// a strict superset of true</span></code></pre>
+      <p>Traces are coalesced to the first render of a burst — a storm logs one stack, not one per render — and trace again once the tag idles for a second.</p>
 
       <h3>Live production debugging</h3>
       <p>To enable debug mode from the browser console in production, expose <code>CoupElement</code> on window somewhere in your app:</p>

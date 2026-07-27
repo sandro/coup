@@ -1032,6 +1032,58 @@ static attrs = { 'playlist-id': String }
 // Access via this._attrs['playlist-id']
 ```
 
+## Debug Mode
+
+Flip one switch and coup watches your back:
+
+```js
+CoupElement.debug = true     // warnings + render monitor + cheap render log
+CoupElement.debug = 'trace'  // ...plus a stack trace per render
+CoupElement.debug = false    // off (production default)
+```
+
+When enabled (`true` or `'trace'`):
+
+- **Render logging** — every render logs a one-line entry naming the component and the store key that caused it (`<app-root> render (sidebarWidth)`)
+- **Render monitor** — renders are counted, timed, and attributed per tag; a *render storm* warns (see below)
+- **Error overlay** — if `template()` throws, a full-screen overlay shows the component, message, and stack
+- **Prop freezing** — object/array props are frozen to catch accidental mutation
+- **Prop shadowing** — warns if a prop name collides with a CoupElement method
+- **Undefined template** — warns if `template()` returns `undefined` instead of `` html`...` ``
+
+Zero cost when off — every check is gated behind the flag, and `Store.set`'s fast path is byte-for-byte identical to production.
+
+### Render monitor
+
+coup re-renders a whole component at a time, so the same store write is nearly free in a small leaf and expensive in the app shell. A value that ticks on a timer, a drag, or a stream can quietly re-render an ancestor dozens of times a second — the framework's main performance trap.
+
+Debug mode measures it. `Store.set` records which keys actually changed value, and any render scheduled during that update is attributed to them. When one tag renders more than **25 times in a second**, coup warns once (5s cooldown), naming the writer, not the victim. The keys and worst-render time it reports are taken from that one-second window, so a key that went quiet earlier is never blamed:
+
+```
+[coup] render storm: <app-root> rendered 26x in the last 1000ms
+(0.6ms worst render). Store keys written nearby: sidebarWidth(198).
+If one value changes continuously (a timer, a drag, a stream), write
+it to the DOM directly and commit to the store once when it settles.
+```
+
+Console helpers (debug only):
+
+```js
+__coupRenders()      // console.table: tag / renders / total ms / max ms / avg ms / driving keys
+__coupStoreWrites()  // recent store writes, newest last (changed keys vs no-op writes)
+__coupResetRenders() // clear tallies
+```
+
+### Render stack traces
+
+Stack traces are their own level — `console.trace()` formats a full stack on every render and buries a storm under identical stacks, so `debug = true` logs the cheap one-line entry instead. Opt in when you need to know *where* a render came from:
+
+```js
+CoupElement.debug = 'trace'  // a strict superset of true
+```
+
+Traces coalesce to the first render of a burst (one trace per storm), then trace again once the tag idles for a second.
+
 ## Examples
 
 ```
@@ -1060,7 +1112,7 @@ npm install
 node test.mjs
 ```
 
-Runs a headless Playwright test suite covering rendering, adding, removing, reordering, shuffling, attribute changes, and prop→attr bridging.
+Runs a headless Playwright test suite covering rendering, adding, removing, reordering, shuffling, attribute changes, prop→attr bridging, the store, and the debug render monitor (counting, attribution, storm warnings, and trace coalescing).
 
 ## Design Decisions
 

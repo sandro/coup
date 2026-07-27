@@ -239,9 +239,38 @@ this.$$('input')    // querySelectorAll
 ## Debug mode
 
 ```js
+CoupElement.debug = true     // warnings + render monitor + cheap render log
+CoupElement.debug = 'trace'  // ...plus a stack trace per render
+CoupElement.debug = false    // off (production default)
+
+// true:
+//   warns: undefined template(), shadowed method names
+//   freezes prop objects to catch accidental mutation
+//   logs a one-line render entry naming the causing store key
+//   measures renders and warns on a render storm (see below)
+//   shows visible error overlay when template() throws
+// 'trace' adds a stack trace, coalesced to one per burst
+```
+
+## Render monitor (debug only)
+
+```js
 CoupElement.debug = true
-// warns: undefined template(), shadowed method names
-// freezes prop objects to catch accidental mutation
-// logs render triggers to console
-// shows visible error overlay when template() throws
+
+// Warns once when one tag renders >25x in a second, naming the
+// store key that drove it — the writer, not the victim:
+//   [coup] render storm: <app-root> rendered 26x in the last
+//   1000ms (0.6ms worst render). Store keys written nearby:
+//   sidebarWidth(198). If one value changes continuously (a
+//   timer, a drag, a stream), write it to the DOM directly and
+//   commit to the store once when it settles.
+
+__coupRenders()      // console.table: tag / renders / ms / driving keys
+__coupStoreWrites()  // recent store writes, newest last
+__coupResetRenders() // clear tallies
+
+// Stack traces are their own level (they dominate debug cost and
+// spam a storm). Turn them on to find where a render came from:
+CoupElement.debug = 'trace'
+// coalesced to the first render of a burst — one trace per storm
 ```
