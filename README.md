@@ -8,7 +8,7 @@ You don't need a build step. You don't need a virtual DOM. You don't need hooks,
 
 Coup is a backbone you can graft opinions onto. It gives you the spine — rendering, events, lifecycle — and you attach whatever you want. No adapter layer, no plugin system, no "the coup way" of integrating things. It's your component, your DOM, your code.
 
-**Under 700 lines. One dependency ([lit-html](https://lit.dev/docs/libraries/standalone-templates/), ~3KB gzip). No build step. No CLI. No starter template.**
+**One file. One dependency ([lit-html](https://lit.dev/docs/libraries/standalone-templates/), ~3KB gzip). No build step. No CLI. No starter template.**
 
 > **[Live examples →](https://sandro.github.io/coup/)**
 
@@ -407,7 +407,7 @@ this.$$('input')          // → all input elements inside this component
 
 ## State Management with `Store`
 
-Coup includes a lightweight `Store` class for shared state. It's 15 lines of code — an observable object with `set()` and `subscribe()`. Use it when multiple components need the same data. **It's entirely optional** — you can use any state management approach you like, or just keep state local to components.
+Coup includes a lightweight `Store` class for shared state — an observable object with `set()` and `subscribe()`. Use it when multiple components need the same data. **It's entirely optional** — you can use any state management approach you like, or just keep state local to components.
 
 ### Creating a store
 
@@ -1150,7 +1150,7 @@ The state management story in frontend has been a fifteen-year detour. It's wort
 
 **The browser already has a primitive for "Component A changed something, Component B needs to know."** It's called an event. `window.dispatchEvent(new CustomEvent('cart:updated', { detail: items }))`. Any component can listen. No imports between them. No provider wrappers. No dependency injection. No atom graphs. They share a contract — an event name and a shape — and that's it.
 
-The one gap events don't fill: a late-mounting component needs current state, not just future changes. That's what coup's `Store` is — 15 lines of code. An object you can read at any time, plus `subscribe()` for changes. Not a paradigm. Not an architecture. A plain object with a listener list.
+The one gap events don't fill: a late-mounting component needs current state, not just future changes. That's what coup's `Store` is — an object you can read at any time, plus `subscribe()` for changes. Not a paradigm. Not an architecture. A plain object with a listener list.
 
 **Derived state is the same story.** Redux needs `reselect` for memoized selectors. Jotai needs derived atoms. Vue needs `computed()`. Svelte 5 needs `$derived()`. Coup needs... a function:
 
