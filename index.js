@@ -50,9 +50,154 @@ function shallowEqual(a, b) {
 // Zero cost when off — all checks are gated behind the flag.
 
 let _debug = false
+let _traceRenders = false  // true when debug === 'trace'
 
 function warn(tag, msg, ...args) {
   if (_debug) console.warn(`[coup] <${tag}> ${msg}`, ...args)
+}
+
+// --- Debug: render monitor ---
+// coup re-renders a whole component, which makes a cheap leaf and an expensive
+// ancestor behave very differently under the same update. A value that ticks on
+// a timer is nearly free inside a small component and costly inside the app
+// shell. That asymmetry is the framework's main performance trap, so debug mode
+// measures it rather than leaving you to spot it in the log.
+//
+// Tracked per tag: render count, wall time, and which store keys were being
+// written when the render happened. Store.set records the keys whose value
+// actually changed, and any render scheduled during that notify is credited to
+// them — so a storm names the writer, not the victim. Renders not caused by a
+// store write (props, explicit render()) are recorded with no cause, and the
+// storm summary reports only the keys seen inside the offending window.
+//
+// Console API (debug mode only):
+//   __coupRenders()      table of tag / renders / total ms / max ms / driving keys
+//   __coupStoreWrites()  recent store writes, newest last
+//   __coupResetRenders() clear tallies
+
+// Renders/sec for one tag before the alarm trips. Renders are meant to be rare
+// and explainable; sustained bursts mean a continuously-changing value is
+// reaching a component that should not redraw for it.
+const STORM_RENDERS = 25
+const STORM_WINDOW_MS = 1000
+const STORM_COOLDOWN_MS = 5000
+const WRITE_LOG_MAX = 200
+
+function now() {
+  return (typeof performance !== 'undefined' && performance.now)
+    ? performance.now()
+    : Date.now()
+}
+
+const _renderStats = new Map()
+const _storeWrites = []
+const _stormWarned = new Map()
+// Keys being written by the Store.set currently notifying subscribers. Renders
+// scheduled synchronously during a notify are attributed to these.
+let _writingKeys = null
+
+function _statFor(tag) {
+  let s = _renderStats.get(tag)
+  if (!s) {
+    // count/totalMs/maxMs/keys are lifetime totals, for __coupRenders().
+    // recent[] is the rolling STORM_WINDOW_MS of {t, ms, keys}, and the storm
+    // warning reports only from it — a warning must describe the burst that
+    // just happened, not everything the tag has ever done.
+    s = { count: 0, totalMs: 0, maxMs: 0, keys: new Map(), recent: [] }
+    _renderStats.set(tag, s)
+  }
+  return s
+}
+
+function _recordStoreWrite(changed, unchanged) {
+  _storeWrites.push({ t: now(), keys: changed, noop: unchanged })
+  if (_storeWrites.length > WRITE_LOG_MAX) _storeWrites.shift()
+}
+
+function _recordRender(tag, ms, cause) {
+  const s = _statFor(tag)
+  const t = now()
+  s.count++
+  s.totalMs += ms
+  if (ms > s.maxMs) s.maxMs = ms
+  if (cause) for (const k of cause) s.keys.set(k, (s.keys.get(k) || 0) + 1)
+
+  s.recent.push({ t, ms, keys: cause })
+  const cutoff = t - STORM_WINDOW_MS
+  while (s.recent.length && s.recent[0].t < cutoff) s.recent.shift()
+  if (s.recent.length <= STORM_RENDERS) return
+
+  // performance.now() starts near 0, so a "never warned" sentinel of 0 would
+  // read as "warned at page load" and swallow every storm during the first
+  // STORM_COOLDOWN_MS of a page — exactly when startup storms happen.
+  const last = _stormWarned.has(tag) ? _stormWarned.get(tag) : -Infinity
+  if (t - last < STORM_COOLDOWN_MS) return
+  _stormWarned.set(tag, t)
+
+  // Summarise the window only: which keys drove *these* renders, and the worst
+  // render among them. Lifetime figures would blame a key that went quiet.
+  const windowKeys = new Map()
+  let windowMax = 0
+  for (const r of s.recent) {
+    if (r.ms > windowMax) windowMax = r.ms
+    if (r.keys) for (const k of r.keys) windowKeys.set(k, (windowKeys.get(k) || 0) + 1)
+  }
+  const culprits = _topKeys(windowKeys, 5)
+  console.warn(
+    `[coup] render storm: <${tag}> rendered ${s.recent.length}x in the last ` +
+    `${STORM_WINDOW_MS}ms (${windowMax.toFixed(1)}ms worst render). ` +
+    (culprits.length
+      ? `Store keys written nearby: ${culprits.join(', ')}. `
+      : 'No store writes involved, so this is props or explicit render() calls. ') +
+    'If one value changes continuously (a timer, a drag, a stream), write it to ' +
+    'the DOM directly and commit to the store once when it settles.',
+  )
+}
+
+function _topKeys(map, n) {
+  return [...map.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, n)
+    .map(([k, c]) => `${k}(${c})`)
+}
+
+// Format the cause (an array of store keys) for a one-line render log.
+function _formatCause(keys) {
+  return keys.length ? keys.join(', ') : 'no store write'
+}
+
+// Trace only the first render of a burst. If this tag rendered within the last
+// STORM_WINDOW_MS the burst is ongoing, so skip the (expensive, repetitive)
+// stack trace; once it goes quiet for a window the next render traces again.
+function _shouldTraceRender(tag) {
+  const s = _renderStats.get(tag)
+  if (!s || !s.recent.length) return true
+  return now() - s.recent[s.recent.length - 1].t >= STORM_WINDOW_MS
+}
+
+function _installDebugConsoleAPI() {
+  if (typeof window === 'undefined' || window.__coupRenders) return
+  window.__coupRenders = () => {
+    const rows = [...
+      _renderStats.entries()]
+      .sort((a, b) => b[1].totalMs - a[1].totalMs)
+      .map(([tag, s]) => ({
+        tag,
+        renders: s.count,
+        'total ms': +s.totalMs.toFixed(1),
+        'max ms': +s.maxMs.toFixed(1),
+        'avg ms': +(s.totalMs / s.count).toFixed(2),
+        'driven by': _topKeys(s.keys, 3).join(', ') || '-',
+      }))
+    if (console.table) console.table(rows)
+    return rows
+  }
+  window.__coupStoreWrites = () => _storeWrites.slice()
+  window.__coupResetRenders = () => {
+    _renderStats.clear()
+    _stormWarned.clear()
+    _storeWrites.length = 0
+  }
 }
 
 // --- Debug: error overlay ---
@@ -128,8 +273,33 @@ export class Store {
     const updates = typeof updater === 'function'
       ? updater(this._state)
       : updater
-    this._state = { ...this._state, ...updates }
-    this._listeners.forEach(fn => fn(this._state))
+
+    if (!_debug) {
+      this._state = { ...this._state, ...updates }
+      this._listeners.forEach(fn => fn(this._state))
+      return
+    }
+
+    // Debug mode: record which keys actually changed value, and attribute any
+    // render scheduled during this notify to them. A key written with the value
+    // it already holds still notifies and still re-renders — worth seeing, so
+    // it is logged separately as a no-op write rather than dropped.
+    const prev = this._state
+    const changed = []
+    const noop = []
+    for (const k in updates) {
+      (Object.is(prev[k], updates[k]) ? noop : changed).push(k)
+    }
+    _recordStoreWrite(changed, noop)
+
+    this._state = { ...prev, ...updates }
+    const outer = _writingKeys
+    _writingKeys = changed
+    try {
+      this._listeners.forEach(fn => fn(this._state))
+    } finally {
+      _writingKeys = outer
+    }
   }
 
   /**
@@ -151,9 +321,22 @@ export class CoupElement extends HTMLElement {
   _renderPending = false
   _rendering = false
   _connected = false
+  _renderCause = null  // debug only: store keys that scheduled the pending render
 
-  /** Enable debug mode for all components */
-  static set debug(val) { _debug = val }
+  // Enable debug mode for all components.
+  //   false    off
+  //   true     warnings, render monitor, a cheap one-line render log
+  //   'trace'  everything above, plus a stack trace per render
+  // 'trace' is a strict superset of true, so debug stays truthy for every
+  // gated check and only the trace path reads the level. Stack traces are their
+  // own level because console.trace formats a full stack every render (~25us)
+  // and drowns a storm in identical stacks; when on, the trace is coalesced to
+  // the first render of a burst (see _shouldTraceRender).
+  static set debug(val) {
+    _debug = val
+    _traceRenders = val === 'trace'
+    if (val) _installDebugConsoleAPI()
+  }
   static get debug() { return _debug }
 
   constructor() {
@@ -274,6 +457,11 @@ export class CoupElement extends HTMLElement {
 
   _scheduleRender() {
     if (!this._connected) return
+    // Renders are batched to a microtask, so by the time _applyRender runs the
+    // store write that caused it has long returned. Capture the cause here,
+    // while we are still inside the notify, and keep the first one: that is the
+    // write that actually scheduled this render.
+    if (_debug && _writingKeys && !this._renderCause) this._renderCause = _writingKeys
     if (this._renderPending) return
     this._renderPending = true
     queueMicrotask(() => {
@@ -289,7 +477,22 @@ export class CoupElement extends HTMLElement {
     if (this._rendering) return
     this._rendering = true
     this._renderPending = false  // clear so scheduled microtask is a no-op
-    if (_debug) { console.groupCollapsed(`[coup] <${this.constructor.tag}> render`); console.trace(); console.groupEnd() }
+    let _t0 = 0
+    let _cause = null
+    if (_debug) {
+      _cause = this._renderCause || _writingKeys
+      this._renderCause = null
+      const tag = this.constructor.tag
+      const why = _cause ? ` (${_formatCause(_cause)})` : ''
+      if (_traceRenders && _shouldTraceRender(tag)) {
+        console.groupCollapsed(`[coup] <${tag}> render${why}`)
+        console.trace()
+        console.groupEnd()
+      } else {
+        console.debug(`[coup] <${tag}> render${why}`)
+      }
+      _t0 = now()
+    }
     let ok = false
     try {
       const result = this.template()
@@ -303,6 +506,9 @@ export class CoupElement extends HTMLElement {
       if (_debug) showErrorOverlay(this.constructor.tag, err)
     } finally {
       this._rendering = false
+      // Measured before updated(), so the number is the component's own render
+      // cost and not whatever a post-render hook decides to do.
+      if (_debug) _recordRender(this.constructor.tag, now() - _t0, _cause)
     }
     // Post-render hooks — only fire on successful render
     if (ok) {

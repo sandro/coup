@@ -1236,6 +1236,543 @@ const freezeClassResult = await page.evaluate(async () => {
 assert(freezeClassResult.frozen === false, 'Debug: class instances are NOT frozen')
 assert(freezeClassResult.canMutate === true, 'Debug: class instances remain mutable')
 
+
+// --- Render monitor (debug mode) -------------------------------------------
+// coup re-renders whole components, so a continuously-changing value is cheap
+// in a leaf and expensive in an ancestor. Debug mode measures that and warns.
+
+// Test 44: render monitor tallies renders and attributes them to store keys
+const monitorResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true
+  window.__coupResetRenders()
+
+  const store = new Store({ count: 0, unrelated: 0 })
+
+  class MonTally extends CoupElement {
+    static tag = 'mon-tally'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.count}</span>` }
+  }
+  MonTally.define()
+
+  const el = document.createElement('mon-tally')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  for (let i = 0; i < 3; i++) {
+    store.set({ count: i + 1 })
+    await new Promise(r => setTimeout(r, 20))
+  }
+
+  const rows = window.__coupRenders()
+  const row = rows.find(r => r.tag === 'mon-tally')
+  const writes = window.__coupStoreWrites()
+
+  CoupElement.debug = false
+  el.remove()
+  return {
+    renders: row ? row.renders : 0,
+    drivenBy: row ? row['driven by'] : '',
+    hasTiming: row ? typeof row['total ms'] === 'number' : false,
+    writeCount: writes.length,
+  }
+})
+assert(monitorResult.renders === 4, `Monitor: counted renders (got ${monitorResult.renders}, expected 4: mount + 3 writes)`)
+assert(monitorResult.drivenBy.includes('count'), `Monitor: attributed renders to 'count' (got "${monitorResult.drivenBy}")`)
+assert(monitorResult.hasTiming, 'Monitor: records render timing')
+assert(monitorResult.writeCount === 3, `Monitor: logged store writes (got ${monitorResult.writeCount})`)
+
+// Test 45: no-op writes are recorded separately from real changes
+const noopResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true
+  window.__coupResetRenders()
+
+  const store = new Store({ n: 7 })
+  class MonNoop extends CoupElement {
+    static tag = 'mon-noop'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.n}</span>` }
+  }
+  MonNoop.define()
+  const el = document.createElement('mon-noop')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  store.set({ n: 7 })  // same value: still notifies, still re-renders
+  await new Promise(r => setTimeout(r, 30))
+
+  const w = window.__coupStoreWrites()[0]
+  CoupElement.debug = false
+  el.remove()
+  return { changed: w.keys, noop: w.noop }
+})
+assert(noopResult.changed.length === 0, 'Monitor: unchanged value not counted as a change')
+assert(noopResult.noop.includes('n'), 'Monitor: unchanged value logged as a no-op write')
+
+// Test 46: a storm warns and names the store key responsible
+const stormResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true
+  window.__coupResetRenders()
+
+  const warnings = []
+  const origWarn = console.warn
+  console.warn = (...a) => { warnings.push(String(a[0])); origWarn.apply(console, a) }
+
+  const store = new Store({ ticker: 0 })
+  class MonStorm extends CoupElement {
+    static tag = 'mon-storm'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.ticker}</span>` }
+  }
+  MonStorm.define()
+  const el = document.createElement('mon-storm')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  // 40 separate tasks so each write gets its own render (a tight synchronous
+  // loop would batch into one microtask and legitimately render once).
+  for (let i = 0; i < 40; i++) {
+    store.set({ ticker: i + 1 })
+    await new Promise(r => setTimeout(r, 5))
+  }
+
+  console.warn = origWarn
+  CoupElement.debug = false
+  el.remove()
+  const storm = warnings.find(w => w.includes('render storm'))
+  return { warned: !!storm, text: storm || '' }
+})
+assert(stormResult.warned, 'Monitor: warns on a render storm')
+assert(stormResult.text.includes('mon-storm'), 'Monitor: storm warning names the component')
+assert(stormResult.text.includes('ticker'), `Monitor: storm warning names the store key (got "${stormResult.text.slice(0, 160)}")`)
+
+// Test 47: batched writes in one tick stay a single render (no false alarm)
+const batchResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true
+  window.__coupResetRenders()
+
+  const store = new Store({ a: 0, b: 0 })
+  class MonBatch extends CoupElement {
+    static tag = 'mon-batch'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.a}${store.state.b}</span>` }
+  }
+  MonBatch.define()
+  const el = document.createElement('mon-batch')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+  window.__coupResetRenders()
+
+  for (let i = 0; i < 30; i++) store.set({ a: i, b: i })  // same tick
+  await new Promise(r => setTimeout(r, 50))
+
+  const rows = window.__coupRenders()
+  const row = rows.find(r => r.tag === 'mon-batch')
+  CoupElement.debug = false
+  el.remove()
+  return { renders: row ? row.renders : 0 }
+})
+assert(batchResult.renders === 1, `Monitor: 30 same-tick writes = 1 render (got ${batchResult.renders})`)
+
+// Test 48: monitor is inert when debug is off
+const offResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true
+  window.__coupResetRenders()
+  CoupElement.debug = false
+
+  const store = new Store({ v: 0 })
+  class MonOff extends CoupElement {
+    static tag = 'mon-off'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.v}</span>` }
+  }
+  MonOff.define()
+  const el = document.createElement('mon-off')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+  for (let i = 0; i < 5; i++) { store.set({ v: i }); await new Promise(r => setTimeout(r, 10)) }
+
+  const rows = window.__coupRenders()
+  const writes = window.__coupStoreWrites()
+  el.remove()
+  return { rowCount: rows.length, writeCount: writes.length, stillRendered: el.textContent }
+})
+assert(offResult.rowCount === 0, 'Monitor: records nothing when debug is off')
+assert(offResult.writeCount === 0, 'Monitor: logs no store writes when debug is off')
+
+// Test 49: debug=true logs a cheap render line, no stack trace
+const traceDefaultResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true  // not 'trace' — no stacks
+  window.__coupResetRenders()
+
+  let traces = 0
+  let debugs = 0
+  const origTrace = console.trace
+  const origDebug = console.debug
+  console.trace = () => { traces++ }
+  console.debug = (...a) => { if (String(a[0]).includes('render')) debugs++ }
+
+  const store = new Store({ n: 0 })
+  class TraceDefault extends CoupElement {
+    static tag = 'trace-default'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.n}</span>` }
+  }
+  TraceDefault.define()
+  const el = document.createElement('trace-default')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  for (let i = 0; i < 5; i++) {
+    store.set({ n: i + 1 })
+    await new Promise(r => setTimeout(r, 10))
+  }
+
+  console.trace = origTrace
+  console.debug = origDebug
+  CoupElement.debug = false
+  el.remove()
+  return { traces, debugs }
+})
+assert(traceDefaultResult.traces === 0, `Trace: debug=true prints no stack traces (got ${traceDefaultResult.traces})`)
+assert(traceDefaultResult.debugs >= 6, `Trace: cheap per-render debug line still fires (got ${traceDefaultResult.debugs}, expected >=6: mount + 5 writes)`)
+
+// Test 50: the cheap render line names the store key that caused it
+const traceCauseResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true
+  window.__coupResetRenders()
+
+  const lines = []
+  const origDebug = console.debug
+  console.debug = (...a) => { lines.push(String(a[0])) }
+
+  const store = new Store({ sidebarWidth: 100 })
+  class TraceCause extends CoupElement {
+    static tag = 'trace-cause'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.sidebarWidth}</span>` }
+  }
+  TraceCause.define()
+  const el = document.createElement('trace-cause')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  store.set({ sidebarWidth: 200 })
+  await new Promise(r => setTimeout(r, 30))
+
+  console.debug = origDebug
+  CoupElement.debug = false
+  el.remove()
+  const caused = lines.find(l => l.includes('sidebarWidth'))
+  return { caused: caused || '' }
+})
+assert(traceCauseResult.caused.includes('trace-cause'), `Trace: render line names the tag (got "${traceCauseResult.caused}")`)
+assert(traceCauseResult.caused.includes('sidebarWidth'), `Trace: render line names the causing store key (got "${traceCauseResult.caused}")`)
+
+// Test 51: debug='trace' coalesces a burst to a single stack trace
+const traceBurstResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true  // mount without tracing, to keep it out of the count
+  window.__coupResetRenders()
+
+  const store = new Store({ ticker: 0 })
+  class TraceBurst extends CoupElement {
+    static tag = 'trace-burst'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.ticker}</span>` }
+  }
+  TraceBurst.define()
+  const el = document.createElement('trace-burst')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  // Spy after mount so only the burst below is measured.
+  let traces = 0
+  const origTrace = console.trace
+  const origGroup = console.groupCollapsed
+  const origEnd = console.groupEnd
+  console.trace = () => { traces++ }
+  console.groupCollapsed = () => {}
+  console.groupEnd = () => {}
+  CoupElement.debug = 'trace'
+  window.__coupResetRenders()  // empty s.times so the burst below starts fresh
+
+  // 30 renders spaced 5ms apart — all inside one STORM_WINDOW_MS (1000ms).
+  for (let i = 0; i < 30; i++) {
+    store.set({ ticker: i + 1 })
+    await new Promise(r => setTimeout(r, 5))
+  }
+
+  console.trace = origTrace
+  console.groupCollapsed = origGroup
+  console.groupEnd = origEnd
+  CoupElement.debug = false
+  el.remove()
+  return { traces }
+})
+assert(traceBurstResult.traces === 1, `Trace: a 30-render burst coalesces to 1 trace (got ${traceBurstResult.traces})`)
+
+// Test 52: after the tag goes quiet for a window, the next render traces again
+const traceQuietResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true  // mount without tracing, to keep it out of the count
+  window.__coupResetRenders()
+
+  const store = new Store({ v: 0 })
+  class TraceQuiet extends CoupElement {
+    static tag = 'trace-quiet'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.v}</span>` }
+  }
+  TraceQuiet.define()
+  const el = document.createElement('trace-quiet')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  // Spy after mount so only the writes below are measured.
+  let traces = 0
+  const origTrace = console.trace
+  const origGroup = console.groupCollapsed
+  const origEnd = console.groupEnd
+  console.trace = () => { traces++ }
+  console.groupCollapsed = () => {}
+  console.groupEnd = () => {}
+  CoupElement.debug = 'trace'
+  window.__coupResetRenders()  // empty s.times so the first write starts fresh
+
+  store.set({ v: 1 })                       // first render of a burst -> trace
+  await new Promise(r => setTimeout(r, 20))
+  const afterFirst = traces
+  await new Promise(r => setTimeout(r, 1100)) // idle past STORM_WINDOW_MS
+  store.set({ v: 2 })                       // quiet again -> trace once more
+  await new Promise(r => setTimeout(r, 20))
+
+  console.trace = origTrace
+  console.groupCollapsed = origGroup
+  console.groupEnd = origEnd
+  CoupElement.debug = false
+  el.remove()
+  return { afterFirst, afterQuiet: traces }
+})
+assert(traceQuietResult.afterFirst === 1, `Trace: first render of a burst traces (got ${traceQuietResult.afterFirst})`)
+assert(traceQuietResult.afterQuiet === 2, `Trace: a render after a quiet window traces again (got ${traceQuietResult.afterQuiet})`)
+
+// Test 53: debug='trace' is a superset of true — it still counts renders
+const traceSupersetResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = 'trace'
+  window.__coupResetRenders()
+  const origTrace = console.trace, origGroup = console.groupCollapsed, origEnd = console.groupEnd
+  console.trace = () => {}; console.groupCollapsed = () => {}; console.groupEnd = () => {}
+
+  const store = new Store({ count: 0 })
+  class TraceSuperset extends CoupElement {
+    static tag = 'trace-superset'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.count}</span>` }
+  }
+  TraceSuperset.define()
+  const el = document.createElement('trace-superset')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+  for (let i = 0; i < 3; i++) { store.set({ count: i + 1 }); await new Promise(r => setTimeout(r, 20)) }
+
+  const rows = window.__coupRenders()
+  const row = rows.find(r => r.tag === 'trace-superset')
+  console.trace = origTrace; console.groupCollapsed = origGroup; console.groupEnd = origEnd
+  CoupElement.debug = false
+  el.remove()
+  return { renders: row ? row.renders : 0 }
+})
+assert(traceSupersetResult.renders === 4, `Trace: debug='trace' still counts renders (got ${traceSupersetResult.renders}, expected 4)`)
+
+// Test 54: debug=false means no render logging at all
+const traceOffResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = false
+
+  let traces = 0
+  let debugs = 0
+  const origTrace = console.trace
+  const origDebug = console.debug
+  console.trace = () => { traces++ }
+  console.debug = (...a) => { if (String(a[0]).includes('render')) debugs++ }
+
+  const store = new Store({ n: 0 })
+  class TraceOff extends CoupElement {
+    static tag = 'trace-off'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.n}</span>` }
+  }
+  TraceOff.define()
+  const el = document.createElement('trace-off')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+  for (let i = 0; i < 3; i++) { store.set({ n: i + 1 }); await new Promise(r => setTimeout(r, 10)) }
+
+  console.trace = origTrace
+  console.debug = origDebug
+  el.remove()
+  return { traces, debugs }
+})
+assert(traceOffResult.traces === 0, 'Trace: no traces when debug is off')
+assert(traceOffResult.debugs === 0, 'Trace: no render logging at all when debug is off')
+
+// Test 55: a storm on a FRESH page still warns.
+// Regression: the cooldown used `|| 0` as its "never warned" sentinel, but
+// performance.now() starts near 0, so `t - 0` read as the page's age and
+// suppressed every storm during the first STORM_COOLDOWN_MS — exactly when
+// startup storms happen. A fresh page is used because the main suite runs long
+// enough that performance.now() has already passed the cooldown, which is what
+// let the original bug hide.
+const freshPage = await browser.newPage()
+await freshPage.goto(`${BASE}/examples/2-tasks/index.html`)
+await freshPage.waitForTimeout(1500)
+const earlyStormResult = await freshPage.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true
+  window.__coupResetRenders()
+
+  const warnings = []
+  const origWarn = console.warn
+  console.warn = (...a) => { warnings.push(String(a[0])) }
+
+  const store = new Store({ tick: 0 })
+  class EarlyStorm extends CoupElement {
+    static tag = 'early-storm'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.tick}</span>` }
+  }
+  EarlyStorm.define()
+  const el = document.createElement('early-storm')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  for (let i = 0; i < 30; i++) {
+    store.set({ tick: i + 1 })
+    await new Promise(r => setTimeout(r, 5))
+  }
+
+  console.warn = origWarn
+  CoupElement.debug = false
+  el.remove()
+  return {
+    pageAge: Math.round(performance.now()),
+    warned: warnings.filter(w => w.includes('render storm')).length,
+  }
+})
+await freshPage.close()
+assert(earlyStormResult.pageAge < 5000, `Storm: test really did run early in page life (age ${earlyStormResult.pageAge}ms)`)
+assert(earlyStormResult.warned === 1, `Storm: a storm on a fresh page warns (got ${earlyStormResult.warned})`)
+
+// Test 56: the warning blames the key driving the CURRENT window.
+// Regression: render counts were windowed but the key tally was cumulative, so
+// a key that had driven many renders earlier in the component's life outvoted
+// the key actually causing the storm.
+const stormKeyWindowResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true
+  window.__coupResetRenders()
+
+  const warnings = []
+  const origWarn = console.warn
+  console.warn = (...a) => { warnings.push(String(a[0])) }
+
+  const store = new Store({ oldKey: 0, newKey: 0 })
+  class StormKeys extends CoupElement {
+    static tag = 'storm-keys'
+    static subscribe = [store]
+    template() { return html`<span>${store.state.oldKey}${store.state.newKey}</span>` }
+  }
+  StormKeys.define()
+  const el = document.createElement('storm-keys')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  // Phase 1: 40 renders at ~10/sec — busy, but under STORM_RENDERS.
+  for (let i = 0; i < 40; i++) {
+    store.set({ oldKey: i + 1 })
+    await new Promise(r => setTimeout(r, 100))
+  }
+  const warnedAfterPhase1 = warnings.filter(w => w.includes('render storm')).length
+
+  // Phase 2: a real storm, driven only by newKey.
+  for (let i = 0; i < 30; i++) {
+    store.set({ newKey: i + 1 })
+    await new Promise(r => setTimeout(r, 5))
+  }
+
+  console.warn = origWarn
+  CoupElement.debug = false
+  el.remove()
+  const storm = warnings.find(w => w.includes('render storm')) || ''
+  const newPos = storm.indexOf('newKey')
+  const oldPos = storm.indexOf('oldKey')
+  return {
+    warnedAfterPhase1,
+    storm: storm.slice(0, 200),
+    namesNewKey: newPos !== -1,
+    // newKey drove this window, so it must be listed first (keys are sorted by count)
+    newKeyRanksFirst: newPos !== -1 && (oldPos === -1 || newPos < oldPos),
+  }
+})
+assert(stormKeyWindowResult.warnedAfterPhase1 === 0, `Storm: 10 renders/sec is not a storm (got ${stormKeyWindowResult.warnedAfterPhase1} warnings)`)
+assert(stormKeyWindowResult.namesNewKey, `Storm: names the key driving the current window (got "${stormKeyWindowResult.storm}")`)
+assert(stormKeyWindowResult.newKeyRanksFirst, `Storm: the window's dominant key ranks first (got "${stormKeyWindowResult.storm}")`)
+
+// Test 57: the reported worst render is from the window, not all time
+const stormMaxWindowResult = await page.evaluate(async () => {
+  const { CoupElement, Store, html } = await import('coup')
+  CoupElement.debug = true
+  window.__coupResetRenders()
+
+  const warnings = []
+  const origWarn = console.warn
+  console.warn = (...a) => { warnings.push(String(a[0])) }
+
+  const store = new Store({ v: 0, heavy: false })
+  class StormMax extends CoupElement {
+    static tag = 'storm-max'
+    static subscribe = [store]
+    template() {
+      if (store.state.heavy) { const t = performance.now(); while (performance.now() - t < 40) {} }
+      return html`<span>${store.state.v}</span>`
+    }
+  }
+  StormMax.define()
+  const el = document.createElement('storm-max')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+
+  store.set({ heavy: true })                    // one deliberately 40ms render
+  await new Promise(r => setTimeout(r, 80))
+  store.set({ heavy: false })
+  await new Promise(r => setTimeout(r, 1200))   // age it out of the window
+
+  for (let i = 0; i < 30; i++) {                // storm of cheap renders
+    store.set({ v: i + 1 })
+    await new Promise(r => setTimeout(r, 5))
+  }
+
+  console.warn = origWarn
+  const lifetimeMax = window.__coupRenders().find(r => r.tag === 'storm-max')['max ms']
+  CoupElement.debug = false
+  el.remove()
+  const storm = warnings.find(w => w.includes('render storm')) || ''
+  const m = storm.match(/\(([\d.]+)ms worst/)
+  return { windowMax: m ? parseFloat(m[1]) : null, lifetimeMax }
+})
+assert(stormMaxWindowResult.windowMax !== null && stormMaxWindowResult.windowMax < 10, `Storm: worst render is measured over the window (got ${stormMaxWindowResult.windowMax}ms, expected the cheap renders not the old 40ms one)`)
+assert(stormMaxWindowResult.lifetimeMax >= 35, `Storm: __coupRenders() still reports the lifetime max (got ${stormMaxWindowResult.lifetimeMax}ms)`)
+
+
 // Summary
 console.log('\n' + (failed ? '❌ SOME TESTS FAILED' : '🎉 All tests passed!'))
 
