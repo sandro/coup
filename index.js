@@ -328,6 +328,8 @@ export class CoupElement extends HTMLElement {
   _rendering = false
   _connected = false
   _renderCause = null  // debug only: store keys that scheduled the pending render
+  _renderFailed = false // latched by a template() throw; see _failRender
+  _lastErrorSignature = null // dedupes repeated identical render failures
 
   // Enable debug mode for all components.
   //   false    off
@@ -398,6 +400,7 @@ export class CoupElement extends HTMLElement {
       const old = this._attrs[name]
       if (old !== val) {
         this._attrs[name] = val
+        this._clearRenderFailure()
         this._scheduleRender()
       }
     }
@@ -435,6 +438,8 @@ export class CoupElement extends HTMLElement {
             }
             this._props[name] = val
 
+            // New input: the data that broke the last render may be gone.
+            this._clearRenderFailure()
             this._scheduleRender()
             if (this._connected && this.propsChanged) {
               // Batch prop changes — fire once after all props are set
@@ -461,8 +466,22 @@ export class CoupElement extends HTMLElement {
 
   // --- Microtask-batched rendering ---
 
+  // Release the latch set by a failed template(). Called wherever genuinely new
+  // input arrives — a prop, an attribute, a store write, an explicit render() —
+  // because any of those can supply the value whose absence caused the throw.
+  // Recovery is deliberate: a component that renders fine on the next payload
+  // should come back, rather than staying dead for the life of the page.
+  _clearRenderFailure() {
+    this._renderFailed = false
+  }
+
   _scheduleRender() {
     if (!this._connected) return
+    // Latched by a previous template() throw. Something has to change before a
+    // retry is worth anything — a prop, a store write, or an explicit render()
+    // — and each of those clears the latch on its way in. Without this, a
+    // deterministic error re-throws on every scheduled render forever.
+    if (this._renderFailed) return
     // Renders are batched to a microtask, so by the time _applyRender runs the
     // store write that caused it has long returned. Capture the cause here,
     // while we are still inside the notify, and keep the first one: that is the
@@ -507,8 +526,14 @@ export class CoupElement extends HTMLElement {
       }
       litRender(result, this)
       ok = true
+      // A template that throws latches the element (see _failRender). Getting
+      // here means whatever was wrong has been fixed, so let it render again —
+      // and forget the error signature, so a later recurrence is reported as
+      // the news it is rather than swallowed as a duplicate.
+      this._renderFailed = false
+      this._lastErrorSignature = null
     } catch (err) {
-      console.error(`[coup] <${this.constructor.tag}> template() error:`, err)
+      this._failRender(err)
       if (_debug) showErrorOverlay(this.constructor.tag, err)
     } finally {
       this._rendering = false
@@ -526,6 +551,70 @@ export class CoupElement extends HTMLElement {
     }
   }
 
+  // A template() that throws leaves lit-html's render half-applied, and lit
+  // keeps the DOM it already had. That stale tree is the dangerous part: it is
+  // not a blank box the user can see is broken, it is the LAST GOOD FRAME, with
+  // live buttons and running timers describing a state the app is no longer in.
+  //
+  // The bug that motivated this showed a workflow step with a Stop button and a
+  // ticking clock for a query that had finished half a second earlier. Clicking
+  // Stop did nothing, because there was nothing to stop. A blank element would
+  // have been strictly more honest.
+  //
+  // So on failure: replace the stale DOM with an inert marker.
+  //
+  // The marker is rendered THROUGH lit, as an ordinary template. Building it by
+  // hand and appendChild-ing it put it inside the root ChildPart's range, which
+  // is the manipulation lit's own error text warns about — and it meant a
+  // second failure appended a second marker, because render(nothing) on an
+  // already-`nothing` part is a no-op. Letting lit own the marker means lit
+  // diffs it: repeated failures reuse the same node, and a recovering render
+  // replaces it with no cleanup step of ours.
+  _failRender(err) {
+    // Deduplicated by message — see the note on reporting below. Computed first
+    // so the console line is throttled too; it is the louder of the two.
+    const signature = String((err && err.message) || err)
+    const isRepeat = this._lastErrorSignature === signature
+    this._lastErrorSignature = signature
+
+    if (!isRepeat) console.error(`[coup] <${this.constructor.tag}> template() error:`, err)
+
+    try {
+      litRender(html`<div
+        data-coup-render-error=${this.constructor.tag}
+        style="padding:8px 10px;font:12px system-ui,sans-serif;color:#c0392b"
+      >⚠ ${this.constructor.tag} failed to render</div>`, this)
+    } catch (e) {
+      // lit could not commit even this (markers ejected by a host that wrote
+      // innerHTML, say). The console error above is already out; a failure
+      // handler must not throw.
+      console.error(`[coup] <${this.constructor.tag}> could not render its error marker:`, e)
+    }
+
+    this._renderFailed = true
+
+    // Report for an app-level logger. coup has no opinion on where this goes:
+    // the host app decides (console, a backend, an overlay). Fired async so a
+    // throwing listener cannot re-enter the render path.
+    //
+    // Deduplicated by message. The latch alone does NOT prevent a flood: the
+    // classic shape is a broken value sitting next to a ticking one (a timer
+    // prop, a stream), and every tick is a prop write that clears the latch on
+    // its way in. That is ten renders a second, all failing the same way. The
+    // first is worth a log line and a backend POST; the next five hundred are
+    // noise. A different error gets through immediately, because that is news.
+    //
+    // `element` is deliberately absent from the detail: the natural listener
+    // keeps everything it is handed, and retaining the element would retain its
+    // whole subtree. A logger needs the tag and the error, not the node.
+    if (isRepeat) return
+    queueMicrotask(() => {
+      window.dispatchEvent(new CustomEvent('coup:render-error', {
+        detail: { tag: this.constructor.tag, error: err },
+      }))
+    })
+  }
+
   // --- Public API ---
 
   /** Override this to return your html`...` template */
@@ -535,6 +624,11 @@ export class CoupElement extends HTMLElement {
 
   /** Trigger a re-render. Call this after changing internal state. */
   render() {
+    // An explicit render() is a deliberate act by the caller, who has usually
+    // just changed the state the template reads. Always honour it: internal
+    // state is invisible to the latch, so this is the only way a component that
+    // renders from this.state can recover.
+    this._clearRenderFailure()
     if (this._connected) {
       this._applyRender()
     }
@@ -559,6 +653,11 @@ export class CoupElement extends HTMLElement {
     this._unbindEvents()
     this._bindEvents()
     this._bindSubscriptions()
+    // Reconnection is new input by definition. A latched element that was
+    // detached missed every store notification while it was out of the tree,
+    // so the very update that fixes it may already have been and gone; without
+    // this it reattaches still showing the error marker, forever.
+    this._clearRenderFailure()
     this._scheduleRender()
     this.connected()
 
@@ -639,7 +738,9 @@ export class CoupElement extends HTMLElement {
         // Async storeChanged just works: do your awaits, render when done.
         this.storeChanged(s, newState)
       } else {
-        // No storeChanged defined — auto-render.
+        // No storeChanged defined — auto-render. New store state is new input,
+        // so a latched element gets another chance at it.
+        this._clearRenderFailure()
         this._scheduleRender()
       }
     }))

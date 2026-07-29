@@ -1816,6 +1816,204 @@ assert(liveResult.live === 'original', `live(): re-render overwrites what the us
 assert(liveResult.plain === 'typed', `live(): plain .value binding still skips the write, which is why live() exists (got "${liveResult.plain}")`)
 
 
+// --- Render error boundary -------------------------------------------------
+//
+// A template() that throws used to leave lit-html's half-applied DOM in place.
+// That stale tree is worse than a blank one: it is the last good frame, with
+// live controls describing a state the app has left. The bug that prompted this
+// left a Stop button and a running clock on a query that had already finished.
+const boundary = await page.evaluate(async () => {
+  const { CoupElement, html } = await import('coup')
+
+  class BoomTest extends CoupElement {
+    static tag = 'boom-test'
+    static props = { rows: Array }
+    constructor() { super(); this.renderCount = 0 }
+    template() {
+      this.renderCount++
+      // Throws when rows is null — exactly the nil-slice-from-JSON case.
+      return html`<button>Stop</button><span>${this.rows.map(r => r).join(',')}</span>`
+    }
+  }
+  BoomTest.define()
+
+  const seen = []
+  window.addEventListener('coup:render-error', (e) => seen.push(e.detail.tag))
+
+  const el = document.createElement('boom-test')
+  el.rows = ['a', 'b']
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+  const goodHtml = el.innerHTML
+  const hasButtonWhenHealthy = !!el.querySelector('button')
+
+  // Break it: the stale DOM must not survive.
+  el.rows = null
+  await new Promise(r => setTimeout(r, 50))
+  const staleButtonSurvived = !!el.querySelector('button')
+  const hasMarker = !!el.querySelector('[data-coup-render-error]')
+
+  // Latch: repeated scheduling must not re-throw over and over.
+  const countAfterFailure = el.renderCount
+  for (let i = 0; i < 5; i++) el._scheduleRender()
+  await new Promise(r => setTimeout(r, 50))
+  const rendersWhileLatched = el.renderCount - countAfterFailure
+
+  // Recovery: new input clears the latch and the component comes back.
+  el.rows = ['x', 'y']
+  await new Promise(r => setTimeout(r, 50))
+  const recovered = !!el.querySelector('button') && !el.querySelector('[data-coup-render-error]')
+
+  const out = {
+    hasButtonWhenHealthy, goodHtml, staleButtonSurvived, hasMarker,
+    rendersWhileLatched, recovered, events: seen.length,
+  }
+  el.remove()
+  return out
+})
+
+assert(boundary.hasButtonWhenHealthy, 'error boundary: healthy component renders normally')
+assert(boundary.staleButtonSurvived === false,
+  'error boundary: a throwing render clears the stale DOM instead of leaving clickable controls')
+assert(boundary.hasMarker, 'error boundary: a visible, inert marker replaces the failed content')
+assert(boundary.rendersWhileLatched === 0,
+  `error boundary: latched element stops re-throwing on every scheduled render (got ${boundary.rendersWhileLatched})`)
+assert(boundary.recovered, 'error boundary: new props clear the latch and the component recovers')
+assert(boundary.events === 1,
+  `error boundary: reports the failure once, for an app-level logger (got ${boundary.events})`)
+
+// An explicit render() must also unlatch: a component that renders from
+// this.state has no props for the latch to notice changing.
+const stateRecovery = await page.evaluate(async () => {
+  const { CoupElement, html } = await import('coup')
+
+  class StateBoom extends CoupElement {
+    static tag = 'state-boom'
+    constructor() { super(); this.state = { rows: null } }
+    template() { return html`<b>${this.state.rows.length}</b>` }
+  }
+  StateBoom.define()
+
+  const el = document.createElement('state-boom')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 50))
+  const broke = !!el.querySelector('[data-coup-render-error]')
+
+  el.state.rows = [1, 2, 3]
+  el.render()
+  await new Promise(r => setTimeout(r, 50))
+  const out = { broke, text: (el.querySelector('b') || {}).textContent }
+  el.remove()
+  return out
+})
+assert(stateRecovery.broke, 'error boundary: state-driven component fails visibly too')
+assert(stateRecovery.text === '3',
+  `error boundary: explicit render() unlatches a state-driven component (got "${stateRecovery.text}")`)
+
+// The shape that actually shows up in production: a broken value sitting next
+// to a ticking one. Every tick is a prop write, so it clears the latch and
+// re-renders — and re-fails. Markers must not accumulate and the log must not
+// flood. An earlier version appended a fresh marker per tick (10/second) while
+// the single-failure tests above stayed green, which is why this one exists.
+const repeated = await page.evaluate(async () => {
+  const { CoupElement, html } = await import('coup')
+
+  class TickBoom extends CoupElement {
+    static tag = 'tick-boom'
+    static props = { rows: Array, tick: Number }
+    template() { return html`<button>Stop</button><span>${this.rows.map(r => r).join(',')}</span>` }
+  }
+  TickBoom.define()
+
+  let events = 0
+  const onErr = () => events++
+  window.addEventListener('coup:render-error', onErr)
+  const errs = []
+  const realError = console.error
+  console.error = (...a) => { errs.push(a[0]) }
+
+  const el = document.createElement('tick-boom')
+  el.rows = ['a']
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 40))
+
+  el.rows = null                     // break it, then "tick" ten times
+  for (let i = 0; i < 10; i++) {
+    el.tick = i
+    await new Promise(r => setTimeout(r, 15))
+  }
+  const duringStorm = {
+    markers: el.querySelectorAll('[data-coup-render-error]').length,
+    events, consoleErrors: errs.length,
+  }
+
+  // A DIFFERENT failure is news and must be reported even mid-storm.
+  el.rows = 'not-an-array'           // .map is not a function — new message
+  await new Promise(r => setTimeout(r, 30))
+  const afterNewError = { events, markers: el.querySelectorAll('[data-coup-render-error]').length }
+
+  // And it still recovers.
+  el.rows = ['x']
+  await new Promise(r => setTimeout(r, 30))
+  const recovered = {
+    btn: (el.querySelector('button') || {}).textContent,
+    markers: el.querySelectorAll('[data-coup-render-error]').length,
+  }
+
+  console.error = realError
+  window.removeEventListener('coup:render-error', onErr)
+  el.remove()
+  return { duringStorm, afterNewError, recovered }
+})
+
+assert(repeated.duringStorm.markers === 1,
+  `repeated failure: exactly one marker, not one per attempt (got ${repeated.duringStorm.markers})`)
+assert(repeated.duringStorm.events === 1,
+  `repeated failure: the identical error is reported once, not once per tick (got ${repeated.duringStorm.events})`)
+assert(repeated.duringStorm.consoleErrors === 1,
+  `repeated failure: console is not flooded either (got ${repeated.duringStorm.consoleErrors})`)
+assert(repeated.afterNewError.events === 2,
+  `repeated failure: a DIFFERENT error still gets through (got ${repeated.afterNewError.events})`)
+assert(repeated.afterNewError.markers === 1,
+  `repeated failure: still one marker after a second distinct error (got ${repeated.afterNewError.markers})`)
+assert(repeated.recovered.btn === 'Stop' && repeated.recovered.markers === 0,
+  `repeated failure: recovers after a storm (btn "${repeated.recovered.btn}", ${repeated.recovered.markers} markers)`)
+
+// A latched element that is detached, fixed while away, then reattached must
+// come back. Store notifications are unbound while disconnected, so the update
+// that fixes it can arrive when nothing is listening.
+const reconnect = await page.evaluate(async () => {
+  const { CoupElement, html, Store } = await import('coup')
+  const store = new Store({ rows: null })
+
+  class Reconnector extends CoupElement {
+    static tag = 'boundary-reconnect-test'
+    static subscribe = [store]
+    template() { return html`<b>${store.state.rows.length}</b>` }
+  }
+  Reconnector.define()
+
+  const el = document.createElement('boundary-reconnect-test')
+  document.body.appendChild(el)
+  await new Promise(r => setTimeout(r, 40))
+  const broke = !!el.querySelector('[data-coup-render-error]')
+
+  el.remove()                            // detached: subscription unbound
+  store.set({ rows: [1, 2] })            // fixed while nobody is listening
+  await new Promise(r => setTimeout(r, 20))
+  document.body.appendChild(el)          // back into the tree
+  await new Promise(r => setTimeout(r, 40))
+
+  const out = { broke, text: (el.querySelector('b') || {}).textContent,
+    marker: !!el.querySelector('[data-coup-render-error]') }
+  el.remove()
+  return out
+})
+assert(reconnect.broke, 'reconnect: store-driven component fails visibly')
+assert(reconnect.text === '2' && !reconnect.marker,
+  `reconnect: a latched element recovers when reattached (got "${reconnect.text}", marker=${reconnect.marker})`)
+
+
 // Summary
 console.log('\n' + (failed ? '❌ SOME TESTS FAILED' : '🎉 All tests passed!'))
 
