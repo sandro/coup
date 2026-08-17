@@ -98,6 +98,8 @@ function now() {
 const _renderStats = new Map()
 const _storeWrites = []
 const _stormWarned = new Map()
+// Tags + offending markup already warned about, so a re-render doesn't re-warn.
+const _selectWarned = new Set()
 // Keys being written by the Store.set currently notifying subscribers. Renders
 // scheduled synchronously during a notify are attributed to these.
 let _writingKeys = null
@@ -245,6 +247,36 @@ function showErrorOverlay(tag, err) {
   if (!_overlay.parentNode) document.body.appendChild(_overlay)
 }
 
+// Debug: catch a <select> whose .value is bound while its <option>s render
+// dynamically. lit commits parts in document order, so the property binding
+// runs on a select with no options yet; the browser silently ignores it and
+// auto-selects the first option. Detected from the template's literal strings:
+// a .value= on the <select> open tag plus a value slot before </select>.
+function _scanSelectValueBindings(tag, result) {
+  if (!result || !result.strings) {
+    // A template() can return an array of roots; scan each.
+    if (Array.isArray(result)) for (const r of result) _scanSelectValueBindings(tag, r)
+    return
+  }
+  const src = result.strings.join('\u0000')  //   marks a value slot
+  if (!src.includes('<select') || !src.includes('.value=')) return
+  const openRe = /<select\b[^>]*>/gi
+  let m
+  while ((m = openRe.exec(src))) {
+    const open = m[0]
+    if (!/\.value\s*=/.test(open)) continue
+    const inner = src.slice(m.index + open.length, src.indexOf('</select>', m.index + open.length))
+    if (!inner.includes('\u0000')) continue  // options are static — no ordering bug
+    const sig = tag + '\u0000' + open
+    if (_selectWarned.has(sig)) continue  // once per tag + markup
+    _selectWarned.add(sig)
+    warn(tag,
+      '<select> binds .value with dynamically rendered <option>s — the browser ' +
+      'can\'t honor it on first render and auto-selects the first option. Bind ' +
+      '?selected on each option instead: <option ?selected=${x.id === current}>')
+  }
+}
+
 function esc(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
@@ -344,6 +376,7 @@ export class CoupElement extends HTMLElement {
     _debug = val
     _traceRenders = val === 'trace'
     if (val) _installDebugConsoleAPI()
+    if (!val) _selectWarned.clear()
   }
   static get debug() { return _debug }
 
@@ -524,6 +557,7 @@ export class CoupElement extends HTMLElement {
       if (_debug && result === undefined) {
         warn(this.constructor.tag, 'template() returned undefined. Did you forget to return html`...`?')
       }
+      if (_debug) _scanSelectValueBindings(this.constructor.tag, result)
       litRender(result, this)
       ok = true
       // A template that throws latches the element (see _failRender). Getting

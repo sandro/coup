@@ -1252,6 +1252,20 @@ html<span class="str">`&lt;button @click=${this.save}&gt;Save&lt;/button&gt;`</s
 <span class="cm">// nothing = zero DOM nodes. Use instead of '' or null to avoid empty text nodes.</span>
 html<span class="str">`${this.error ? html`&lt;p class="err"&gt;${this.error}&lt;/p&gt;` : nothing}`</span></code></pre>
 
+      <h3>Selects with dynamic options: bind <code>?selected</code></h3>
+      <p>Template parts commit in document order, so a <code>.value=</code> binding on a
+      <code>&lt;select&gt;</code> commits <em>before</em> its dynamically-rendered
+      <code>&lt;option&gt;</code>s are in the DOM. The browser silently ignores it and
+      auto-selects the first option — even when the store holds a later one. Bind
+      <code>?selected</code> on each option instead, so the selection travels with the
+      option and is correct regardless of render order:</p>
+      <pre><code><span class="cm">// ❌ .value commits before the options exist — first option wins</span>
+html<span class="str">`&lt;select .value=$&#123;current&#125;&gt;$&#123;voices.map(v =&gt; html`&lt;option value=$&#123;v.id&#125;&gt;$&#123;v.name&#125;&lt;/option&gt;`)}&lt;/select&gt;`</span>
+
+<span class="cm">// ✅ ?selected rides along with each option</span>
+html<span class="str">`&lt;select&gt;$&#123;voices.map(v =&gt; html`&lt;option value=$&#123;v.id&#125; ?selected=$&#123;v.id === current&#125;&gt;$&#123;v.name&#125;&lt;/option&gt;`)}&lt;/select&gt;`</span></code></pre>
+      <p>Debug mode warns when it detects this pattern.</p>
+
       <!-- ================================================================ -->
       <h2 id="styling">Styling</h2>
       <p>Coup renders into the light DOM — no Shadow DOM, no CSS encapsulation boundary. This is a feature, not a limitation. Your components are just HTML elements, and you style them with regular CSS.</p>

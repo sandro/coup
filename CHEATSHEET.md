@@ -139,6 +139,22 @@ html`<textarea .value=${live(this.state.text)}></textarea>`
 `live()` reads the DOM property before deciding, so it always re-syncs. Plain
 `.value=${x}` is fine for controls only your code writes.
 
+### `<select>` with dynamic options: bind `?selected`, not `.value`
+
+lit commits template parts in document order, so `.value=${x}` on a `<select>`
+runs while its `<option>`s are not in the DOM yet. The browser silently ignores
+it and auto-selects the first option — even when the store holds a later one:
+
+```js
+// ❌ .value commits before the options exist — first option wins
+<select .value=${current}>${voices.map(v => html`<option value=${v.id}>${v.name}</option>`)}</select>
+
+// ✅ ?selected travels with each option — correct on any render
+<select>${voices.map(v => html`<option value=${v.id} ?selected=${v.id === current}>${v.name}</option>`)}</select>
+```
+
+Debug mode warns when it spots this pattern (`.value` + dynamic children on a `<select>`).
+
 ## Lifecycle
 
 ```js

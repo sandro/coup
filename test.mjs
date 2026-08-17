@@ -1815,6 +1815,60 @@ const liveResult = await page.evaluate(async () => {
 assert(liveResult.live === 'original', `live(): re-render overwrites what the user typed (got "${liveResult.live}")`)
 assert(liveResult.plain === 'typed', `live(): plain .value binding still skips the write, which is why live() exists (got "${liveResult.plain}")`)
 
+// Test: debug-mode select/.value warning ------------------------------------
+// Capture console warnings from the Playwright side (the page cannot listen to
+// its own console events).
+const selectWarnings = []
+page.on('console', (m) => {
+  const t = m.text()
+  if (t.includes('[coup]') && t.includes('.value') && t.includes('select')) selectWarnings.push(t)
+})
+const selectWarnResult = await page.evaluate(async () => {
+  const { CoupElement, html } = await import('coup')
+  CoupElement.debug = true
+
+  // Buggy: .value on a select whose options render dynamically
+  class BuggySelect extends CoupElement {
+    static tag = 'buggy-select'
+    constructor() { super(); this.state = { current: 'mystic', voices: [{ id: 'sage', name: 'Sage' }, { id: 'mystic', name: 'Mystic' }] } }
+    template() {
+      return html`<select .value=${this.state.current}>${this.state.voices.map(v => html`<option value=${v.id}>${v.name}</option>`)}</select>`
+    }
+  }
+  BuggySelect.define()
+  const buggy = document.createElement('buggy-select')
+  document.body.appendChild(buggy)
+  await new Promise(r => setTimeout(r, 50))
+
+  // Re-render to confirm the warning fires once (deduped), not per render
+  buggy.render()
+  await new Promise(r => setTimeout(r, 50))
+
+  // Control: ?selected on options must NOT warn
+  class FixedSelect extends CoupElement {
+    static tag = 'fixed-select'
+    constructor() { super(); this.state = { current: 'mystic', voices: [{ id: 'sage', name: 'Sage' }, { id: 'mystic', name: 'Mystic' }] } }
+    template() {
+      return html`<select>${this.state.voices.map(v => html`<option value=${v.id} ?selected=${v.id === this.state.current}>${v.name}</option>`)}</select>`
+    }
+  }
+  FixedSelect.define()
+  const fixed = document.createElement('fixed-select')
+  document.body.appendChild(fixed)
+  await new Promise(r => setTimeout(r, 50))
+
+  const select = (el) => el.querySelector('select')
+  const out = { buggyValue: select(buggy).value, fixedValue: select(fixed).value }
+  buggy.remove(); fixed.remove()
+  CoupElement.debug = false
+  return out
+})
+// One deduped warning for the buggy component, none for the ?selected control.
+assert(selectWarnings.length === 1,
+  `debug: .value-on-dynamic-select warns exactly once (got ${selectWarnings.length})`)
+assert(selectWarnResult.buggyValue === 'sage', 'debug: buggy select auto-selects first option')
+assert(selectWarnResult.fixedValue === 'mystic', 'debug: ?selected fix keeps the right option')
+
 
 // --- Render error boundary -------------------------------------------------
 //
