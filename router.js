@@ -53,9 +53,21 @@ export class Router {
     this._resolve()
   }
 
-  /** Current hash path (without the #), normalized */
+  /** Current hash path (without the #), normalized. A trailing ?query is
+   *  stripped so routes match on the path alone; read the query via `query`. */
   get path() {
-    return this._normalize(location.hash.slice(1) || '/')
+    const raw = location.hash.slice(1) || '/'
+    const q = raw.indexOf('?')
+    return this._normalize(q === -1 ? raw : raw.slice(0, q))
+  }
+
+  /** Query string of the current hash, parsed (e.g. { q: 'hello', email: 'a@b' }).
+   *  Empty when the hash has no query. */
+  get query() {
+    const raw = location.hash.slice(1) || '/'
+    const q = raw.indexOf('?')
+    if (q === -1) return {}
+    return Object.fromEntries(new URLSearchParams(raw.slice(q + 1)))
   }
 
   /** Navigate to a path (pushes history entry) */
