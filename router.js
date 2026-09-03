@@ -1,14 +1,14 @@
-// coup/router.js — lightweight hash-based SPA router
+// coup/router.js — lightweight SPA router, hash- or history-mode
 //
 // Usage:
 //   import { Router } from './router.js'
 //
-//   const router = new Router([
-//     '/',
-//     '/add',
-//     '/chat/:room',
-//     '/files/*',         // wildcard — matches /files/a/b/c
-//   ])
+//   // Hash mode (default) — URLs look like  /#/chat/:room
+//   const router = new Router(['/', '/add', '/chat/:room', '/files/*'])
+//
+//   // History mode — URLs look like  /chat/:room  (server must serve the
+//   // SPA for every known path; used by history-mode apps e.g. astrology)
+//   const router = new Router(['/chat/:room'], { mode: 'history' })
 //
 //   // In a component template:
 //   if (router.pattern === '/chat/:room') {
@@ -26,11 +26,17 @@
 //   // Replace (no history entry — good for redirects):
 //   router.replace('/chat/general')
 //
-//   // Links:
-//   html`<a href="#/chat/general">General</a>`
+//   // Links — hash mode uses href="#/chat/general"; history mode uses the
+//   // plain path href="/chat/general" (a click interceptor or full page
+//   // load lands on it).
 
 export class Router {
-  constructor(patterns = []) {
+  constructor(patterns = [], { mode = 'hash' } = {}) {
+    if (mode !== 'hash' && mode !== 'history') {
+      throw new Error(`Router: unknown mode "${mode}" (expected "hash" or "history")`)
+    }
+    this._mode = mode
+
     this._routes = patterns.map(p => ({
       pattern: p,
       regex: this._toRegex(p),
@@ -43,41 +49,56 @@ export class Router {
     this.params = {}
 
     this._listeners = new Set()
-    this._onHashChange = () => this._resolveAndNotify()
-    window.addEventListener('hashchange', this._onHashChange)
-
-    if (!location.hash) {
-      // Use replace so we don't fire a double hashchange on first load
-      history.replaceState(null, '', '#/')
+    this._onPop = () => this._resolveAndNotify()
+    if (mode === 'history') {
+      window.addEventListener('popstate', this._onPop)
+    } else {
+      window.addEventListener('hashchange', this._onPop)
+      if (!location.hash) {
+        // Use replace so we don't fire a double hashchange on first load
+        history.replaceState(null, '', '#/')
+      }
     }
     this._resolve()
   }
 
-  /** Current hash path (without the #), normalized. A trailing ?query is
-   *  stripped so routes match on the path alone; read the query via `query`. */
+  /** Current raw path without the query, normalized. Hash mode reads the
+   *  hash; history mode reads the pathname. A trailing ?query is stripped so
+   *  routes match on the path alone; read the query via `query`. */
   get path() {
-    const raw = location.hash.slice(1) || '/'
+    const raw = this._mode === 'history'
+      ? (location.pathname || '/')
+      : (location.hash.slice(1) || '/')
     const q = raw.indexOf('?')
     return this._normalize(q === -1 ? raw : raw.slice(0, q))
   }
 
-  /** Query string of the current hash, parsed (e.g. { q: 'hello', email: 'a@b' }).
-   *  Empty when the hash has no query. */
+  /** Query string of the current location, parsed (e.g. { q: 'hello', email: 'a@b' }).
+   *  Empty when the location has no query. */
   get query() {
-    const raw = location.hash.slice(1) || '/'
-    const q = raw.indexOf('?')
+    const raw = this._mode === 'history'
+      ? (location.search || '')
+      : (location.hash.slice(1) || '/')
+    const q = this._mode === 'history' ? 0 : raw.indexOf('?')
+    if (this._mode === 'history') return q === 0 && raw ? Object.fromEntries(new URLSearchParams(raw)) : {}
     if (q === -1) return {}
     return Object.fromEntries(new URLSearchParams(raw.slice(q + 1)))
   }
 
   /** Navigate to a path (pushes history entry) */
   go(path) {
-    location.hash = '#' + path
+    if (this._mode === 'history') {
+      // pushState doesn't fire popstate, so notify manually.
+      history.pushState(null, '', path)
+      this._resolveAndNotify()
+    } else {
+      location.hash = '#' + path
+    }
   }
 
   /** Navigate without adding a history entry (good for redirects) */
   replace(path) {
-    history.replaceState(null, '', '#' + path)
+    history.replaceState(null, '', this._mode === 'history' ? path : '#' + path)
     this._resolveAndNotify()
   }
 
@@ -95,7 +116,7 @@ export class Router {
 
   /** Clean up */
   destroy() {
-    window.removeEventListener('hashchange', this._onHashChange)
+    window.removeEventListener(this._mode === 'history' ? 'popstate' : 'hashchange', this._onPop)
     this._listeners.clear()
   }
 
